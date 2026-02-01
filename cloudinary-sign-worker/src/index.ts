@@ -6,6 +6,32 @@ export interface Env {
 }
 
 // ----------------------
+// Response Types
+// ----------------------
+interface CloudinaryUploadResponse {
+  public_id: string
+  secure_url: string
+  version: number
+  error?: { message: string }
+}
+
+interface CloudinaryDeleteResponse {
+  result: string
+  error?: { message: string }
+}
+
+// ----------------------
+// CORS Headers (optimized for Flutter mobile apps)
+// ----------------------
+const corsHeaders = {
+  'Content-Type': 'application/json',
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS, GET',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+  'Access-Control-Max-Age': '86400',
+}
+
+// ----------------------
 // Helper: Web Crypto SHA1
 // ----------------------
 async function sha1(message: string): Promise<string> {
@@ -20,7 +46,7 @@ async function sha1(message: string): Promise<string> {
 // ----------------------
 // Generate Cloudinary signature
 // ----------------------
-async function generateSignature(params: Record<string, any>, apiSecret: string) {
+async function generateSignature(params: Record<string, any>, apiSecret: string): Promise<string> {
   const sorted = Object.keys(params)
     .sort()
     .map(key => `${key}=${params[key]}`)
@@ -46,13 +72,16 @@ export async function deleteImage(env: Env, publicId: string) {
 
     const destroyUrl = `https://api.cloudinary.com/v1_1/${env.CLOUD_NAME}/image/destroy`
     const res = await fetch(destroyUrl, { method: "POST", body })
-    const data = (await res.json()) as Record<string, any>
+    const data = await res.json() as CloudinaryDeleteResponse
 
-    if (!res.ok) throw new Error(JSON.stringify(data))
+    if (!res.ok || data.error) {
+      throw new Error(data.error?.message || JSON.stringify(data))
+    }
 
     return { status: "success", result: data.result }
   } catch (err: any) {
-    return { status: "error", message: err.message }
+    console.error("Delete error:", err)
+    return { status: "error", message: err.message || "Failed to delete image" }
   }
 }
 
@@ -65,11 +94,6 @@ export async function setImage(
   oldPublicId?: string
 ) {
   try {
-    // Delete old image if exists
-    if (oldPublicId) {
-      await deleteImage(env, oldPublicId)
-    }
-
     const timestamp = Math.floor(Date.now() / 1000)
     const params = { timestamp }
     const signature = await generateSignature(params, env.API_SECRET)
@@ -82,9 +106,15 @@ export async function setImage(
 
     const uploadUrl = `https://api.cloudinary.com/v1_1/${env.CLOUD_NAME}/image/upload`
     const res = await fetch(uploadUrl, { method: "POST", body })
-    const data = (await res.json()) as Record<string, any>
+    const data = await res.json() as CloudinaryUploadResponse
 
-    if (!res.ok) throw new Error(JSON.stringify(data))
+    if (!res.ok || data.error) {
+      throw new Error(data.error?.message || JSON.stringify(data))
+    }
+
+    if (oldPublicId) {
+      await deleteImage(env, oldPublicId)
+    }
 
     return {
       status: "success",
@@ -93,7 +123,8 @@ export async function setImage(
       version: data.version,
     }
   } catch (err: any) {
-    return { status: "error", message: err.message }
+    console.error("Upload error:", err)
+    return { status: "error", message: err.message || "Failed to upload image" }
   }
 }
 
@@ -108,14 +139,26 @@ type DeleteImageReq = { action: "delete"; publicId: string }
 // ----------------------
 export default {
   async fetch(request: Request, env: Env) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { headers: corsHeaders })
+    }
+
+    if (request.method !== "POST") {
+      return new Response(
+        JSON.stringify({ status: "error", message: "Method not allowed" }),
+        { headers: corsHeaders, status: 405 }
+      )
+    }
+
     try {
-      const req = (await request.json()) as SetImageReq | DeleteImageReq
+      const req = await request.json() as SetImageReq | DeleteImageReq
 
       if (req.action === "set") {
         const { fileBase64, oldPublicId } = req
         const result = await setImage(env, fileBase64, oldPublicId)
         return new Response(JSON.stringify(result), {
-          headers: { "Content-Type": "application/json" },
+          headers: corsHeaders,
+          status: result.status === "success" ? 200 : 400,
         })
       }
 
@@ -123,19 +166,21 @@ export default {
         const { publicId } = req
         const result = await deleteImage(env, publicId)
         return new Response(JSON.stringify(result), {
-          headers: { "Content-Type": "application/json" },
+          headers: corsHeaders,
+          status: result.status === "success" ? 200 : 400,
         })
       }
 
       return new Response(
-        JSON.stringify({ status: "error", message: "Invalid action" }),
-        { headers: { "Content-Type": "application/json" }, status: 400 }
+        JSON.stringify({ status: "error", message: "Invalid action. Use 'set' or 'delete'" }),
+        { headers: corsHeaders, status: 400 }
       )
     } catch (err: any) {
-      return new Response(JSON.stringify({ status: "error", message: err.message }), {
-        headers: { "Content-Type": "application/json" },
-        status: 500,
-      })
+      console.error("Worker error:", err)
+      return new Response(
+        JSON.stringify({ status: "error", message: err.message || "Internal server error" }),
+        { headers: corsHeaders, status: 500 }
+      )
     }
   },
 }
